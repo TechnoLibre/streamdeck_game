@@ -15,6 +15,8 @@ import http.client
 import http.server
 import json
 import os
+import shutil
+import sys
 import tempfile
 import threading
 import unittest
@@ -26,14 +28,17 @@ from test_saves import load
 ROOT = Path(__file__).resolve().parent.parent
 
 
-class TestGalleryAccess(unittest.TestCase):
-    def setUp(self):
+class GalleryServer(unittest.TestCase):
+    """serve() loads a gallery_server.py and serves its GameHandler; get()
+    sends one request to it."""
+
+    def serve(self, gallery_file):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         env = mock.patch.dict(os.environ, {"XDG_DATA_HOME": folder.name})
         env.start()
         self.addCleanup(env.stop)
-        self.gallery = load("gallery_access", ROOT / "gallery_server.py")
+        self.gallery = load("gallery_access", gallery_file)
         self.server = http.server.HTTPServer(
             ("127.0.0.1", 0), self.gallery.GameHandler
         )
@@ -58,6 +63,41 @@ class TestGalleryAccess(unittest.TestCase):
         conn.endheaders()
         res = conn.getresponse()
         return res.status, dict(res.getheaders()), res.read()
+
+
+class TestGalleryPage(GalleryServer):
+    """CONTRACT.md, Gallery: the page served is the index.html next to
+    gallery_server.py, whatever the working directory."""
+
+    def test_the_page_is_the_index_html_next_to_the_gallery(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        tmp = Path(folder.name)
+        games = tmp / "copy/games"
+        games.mkdir(parents=True)
+        for name in ("gallery_server.py", "games_cli.py"):
+            shutil.copy(ROOT / name, games / name)
+        page = b"<!doctype html><html><body>copied page</body></html>\n"
+        (games / "index.html").write_bytes(page)
+        elsewhere = tmp / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "index.html").write_bytes(b"<html>working dir</html>")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(elsewhere)
+        path = mock.patch.object(sys, "path", list(sys.path))
+        path.start()
+        self.addCleanup(path.stop)
+        self.serve(games / "gallery_server.py")
+        self.assertEqual(str(games), self.gallery.SCRIPT_DIR)
+        for route in ("/", "/index.html"):
+            with self.subTest(route=route):
+                status, _headers, body = self.get(route)
+                self.assertEqual((200, page), (status, body))
+
+
+class TestGalleryAccess(GalleryServer):
+    def setUp(self):
+        self.serve(ROOT / "gallery_server.py")
 
     def test_the_extension_and_the_gallery_page_are_served(self):
         for host in ("localhost:%d" % self.port, "127.0.0.1:%d" % self.port):

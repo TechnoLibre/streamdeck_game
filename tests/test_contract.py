@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -38,6 +39,12 @@ REQUIRED_META = {
     "icon",
 }
 IMPORT = re.compile(r"^\s*(?:import|from)\s+(\w+)", re.M)
+# The top-level module each distribution of requirements.txt brings, the
+# only ones a game may import beside the standard library and games_cli.
+REQUIREMENT_MODULES = {"pillow": "PIL", "streamdeck": "StreamDeck"}
+# The time the gallery gives a game to answer --meta, which CONTRACT.md
+# states.
+META_TIMEOUT = 5
 
 KILLING_FAKE = """import os
 with open(os.environ["HARDWARE_WITNESS"], "w") as f:
@@ -194,6 +201,44 @@ class TestLayout(unittest.TestCase):
                 imported = set(IMPORT.findall(game.read_text("utf-8")))
                 self.assertEqual(set(), imported & siblings)
 
+    def test_a_game_imports_nothing_above_the_repository(self):
+        """Every import of a game, a nested one included, names a module of
+        the standard library, games_cli or a package of requirements.txt:
+        never deck_lock nor another module of ERPLibre, which a game run on
+        its own does not have. No game imports relatively, touches sys.path
+        or imports by name at run time."""
+        wanted = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+        distributions = {
+            re.match(r"[A-Za-z0-9_.-]+", line).group(0).lower()
+            for line in wanted.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        self.assertEqual(set(REQUIREMENT_MODULES), distributions)
+        allowed = set(sys.stdlib_module_names) | {"games_cli"}
+        allowed |= set(REQUIREMENT_MODULES.values())
+        dynamic = {"importlib", "imp", "runpy", "pkgutil", "zipimport"}
+        for game in games():
+            with self.subTest(game=game.name):
+                tree = ast.parse(game.read_text(encoding="utf-8"))
+                imported = set()
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        imported |= {a.name.split(".")[0] for a in node.names}
+                    elif isinstance(node, ast.ImportFrom):
+                        self.assertEqual(0, node.level, "relative import")
+                        imported.add(node.module.split(".")[0])
+                    elif isinstance(node, ast.Attribute):
+                        self.assertFalse(
+                            isinstance(node.value, ast.Name)
+                            and node.value.id == "sys"
+                            and node.attr == "path",
+                            "sys.path",
+                        )
+                    elif isinstance(node, ast.Name):
+                        self.assertNotEqual("__import__", node.id)
+                self.assertEqual(set(), imported - allowed)
+                self.assertEqual(set(), imported & dynamic)
+
     def test_games_cli_is_not_a_game_and_imports_the_stdlib_only(self):
         cli = ROOT / "games_cli.py"
         self.assertNotIn(cli, games())
@@ -282,6 +327,36 @@ class TestMeta(unittest.TestCase):
                 self.assertIsInstance(meta["multiplayer"], bool)
                 self.assertIsInstance(meta["sdplus"], bool)
                 self.assertEqual(static_meta(ROOT / name), meta)
+
+    def test_every_game_answers_meta_within_the_gallery_timeout(self):
+        """--meta answers within META_TIMEOUT, the timeout the gallery gives
+        each game when it lists them, without opening a deck. The games run
+        one after the other, so that each time is that game's own."""
+        spec = importlib.util.spec_from_file_location(
+            "gallery_timeout", ROOT / "gallery_server.py"
+        )
+        gallery = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gallery)
+        timeouts = set()
+
+        def meta(argv, **kw):
+            timeouts.add(kw.get("timeout"))
+            return subprocess.CompletedProcess(argv, 0, '{"name": "x"}', "")
+
+        with mock.patch.object(gallery.subprocess, "run", side_effect=meta):
+            gallery._scan_games()
+        self.assertEqual({META_TIMEOUT}, timeouts)
+        for game in games():
+            with self.subTest(game=game.name):
+                start = time.monotonic()
+                res, imported, run_dir = run_without_hardware(
+                    game, "--meta", fakes=IMPORTABLE_HARDWARE
+                )
+                elapsed = time.monotonic() - start
+                self.assertFalse(imported, res.stderr)
+                self.assertEqual([], run_dir)
+                self.assertEqual(0, res.returncode, res.stderr)
+                self.assertLess(elapsed, META_TIMEOUT)
 
     def test_every_game_describes_itself_in_french(self):
         """description_fr, optional for a reader, is in every game here;

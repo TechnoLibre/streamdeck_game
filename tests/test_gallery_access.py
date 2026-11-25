@@ -160,6 +160,24 @@ class TestGalleryAccess(unittest.TestCase):
         self.assertEqual((200, 1), (status, json.loads(body)["deleted_count"]))
         self.assertEqual(200, self.get("/api/games")[0])
 
+    def test_launch_answers_503_when_no_terminal_can_run_the_game(self):
+        """CONTRACT.md, Gallery: with neither gnome-terminal nor xterm on
+        PATH, /launch/<id> starts nothing and answers 503 with
+        {"error": "<one line>"}."""
+        empty = tempfile.TemporaryDirectory()
+        self.addCleanup(empty.cleanup)
+        with mock.patch.object(
+            self.gallery, "_games_refusal", return_value=None
+        ), mock.patch.dict(os.environ, {"PATH": empty.name}):
+            status, headers, body = self.get("/launch/snake", act=True)
+        self.assertEqual(503, status)
+        self.assertEqual("application/json", headers["Content-Type"])
+        answer = json.loads(body)
+        self.assertEqual(["error"], list(answer))
+        self.assertTrue(answer["error"].strip())
+        self.assertNotIn("\n", answer["error"])
+        self.assertIsNone(self.gallery._current_game_proc)
+
     def test_the_page_sends_the_header_on_every_action(self):
         page = (ROOT / "index.html").read_text(encoding="utf-8")
         actions = ("/launch/", "/stop", "/api/saves/delete/",

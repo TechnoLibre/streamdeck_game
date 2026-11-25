@@ -8,7 +8,9 @@ on PYTHONPATH: importing the killing fakes writes a witness file and exits
 99, so a game that goes past its command line never reaches a real deck.
 The importable fakes let a game define GAME_META and answer --meta; only
 DeviceManager().enumerate(), the first step towards a deck, kills it, with
-77. XDG_RUNTIME_DIR points at an empty directory: a game that took the deck
+77. The playable fakes go on: DeviceManager().enumerate() gives one fake
+deck, PIL draws nothing, and a game plays until it is told to quit.
+XDG_RUNTIME_DIR points at an empty directory: a game that took the deck
 lock would leave its file there.
 
     python3 -m unittest discover -s tests
@@ -19,7 +21,9 @@ import concurrent.futures
 import importlib.util
 import json
 import os
+import contextlib
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -93,6 +97,154 @@ IMPORTABLE_HARDWARE = {
         "class TransportError(Exception):\n    pass\n"
     ),
 }
+# One deck, a Stream Deck + when the game's GAME_META says sdplus, else a
+# 15-key Stream Deck. Its is_open() writes the witness when the main thread
+# calls it from a `while` line of the game: the game is then in the loop
+# that ends when the player quits.
+FAKE_ENUMERATED_DEVICE = """import linecache
+import os
+import sys
+import threading
+
+PLUS = os.environ.get("FAKE_DECK") == "plus"
+
+
+class FakeDeck:
+    DECK_TOUCH = PLUS
+    DIAL_COUNT = 4 if PLUS else 0
+    KEY_COUNT = 8 if PLUS else 15
+    SCREEN_PIXEL_WIDTH = TOUCHSCREEN_PIXEL_WIDTH = 800 if PLUS else 0
+    SCREEN_PIXEL_HEIGHT = TOUCHSCREEN_PIXEL_HEIGHT = 100 if PLUS else 0
+
+    def __init__(self):
+        self._open = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def open(self):
+        self._open = True
+
+    def close(self):
+        self._open = False
+
+    def is_open(self):
+        if threading.current_thread() is threading.main_thread():
+            frame = sys._getframe(1)
+            while frame and frame.f_code.co_filename != sys.argv[0]:
+                frame = frame.f_back
+            if frame and linecache.getline(
+                frame.f_code.co_filename, frame.f_lineno
+            ).strip().startswith("while"):
+                with open(os.environ["HARDWARE_WITNESS"], "w") as f:
+                    f.write("playing")
+        return self._open
+
+    def is_visual(self):
+        return True
+
+    def deck_type(self):
+        return "Stream Deck +" if PLUS else "Stream Deck Original"
+
+    def id(self):
+        return "fake"
+
+    def get_serial_number(self):
+        return "FAKE"
+
+    def key_count(self):
+        return self.KEY_COUNT
+
+    def key_layout(self):
+        return (2, 4) if PLUS else (3, 5)
+
+    def dial_count(self):
+        return self.DIAL_COUNT
+
+    def key_image_format(self):
+        side = 120 if PLUS else 72
+        return {"size": (side, side), "format": "JPEG",
+                "flip": (False, False), "rotation": 0}
+
+    def touchscreen_image_format(self):
+        return {"size": (self.TOUCHSCREEN_PIXEL_WIDTH,
+                         self.TOUCHSCREEN_PIXEL_HEIGHT),
+                "format": "JPEG", "flip": (False, False), "rotation": 0}
+
+    def __getattr__(self, name):
+        # reset, set_brightness, set_key_image, set_*_callback and the
+        # other setters: a deck that accepts everything.
+        if name.startswith(("set_", "reset")):
+            return lambda *_args, **_kw: None
+        raise AttributeError(name)
+
+
+class DeviceManager:
+    def enumerate(self):
+        return [FakeDeck()]
+"""
+# The three PIL modules the games import, sized like the real ones: an
+# image keeps its size, a text box is 6 pixels a character, 10 high.
+FAKE_PIL_IMAGE = """class _Image:
+    def __init__(self, mode, size, color=None):
+        self.mode = mode
+        self.size = tuple(size)
+        self.width, self.height = self.size
+
+    def __getattr__(self, _name):
+        return lambda *_args, **_kw: self
+
+
+def new(mode, size, color=None):
+    return _Image(mode, size, color)
+"""
+FAKE_PIL_IMAGEDRAW = """class _Draw:
+    def __init__(self, image, mode=None):
+        self.image = image
+
+    def textbbox(self, xy, text, *_args, **_kw):
+        return (xy[0], xy[1], xy[0] + 6 * len(str(text)), xy[1] + 10)
+
+    def textlength(self, text, *_args, **_kw):
+        return 6.0 * len(str(text))
+
+    def __getattr__(self, _name):
+        return lambda *_args, **_kw: None
+
+
+def Draw(image, mode=None):
+    return _Draw(image, mode)
+"""
+FAKE_PIL_IMAGEFONT = """class _Font:
+    def __init__(self, size=10):
+        self.size = size
+
+    def getbbox(self, text, *_args, **_kw):
+        return (0, 0, 6 * len(str(text)), self.size)
+
+    def getlength(self, text, *_args, **_kw):
+        return 6.0 * len(str(text))
+
+
+def load_default(size=10):
+    return _Font(size)
+"""
+PLAYABLE_HARDWARE = dict(
+    IMPORTABLE_HARDWARE,
+    **{
+        "StreamDeck/DeviceManager.py": FAKE_ENUMERATED_DEVICE,
+        "PIL/__init__.py": "",
+        "PIL/Image.py": FAKE_PIL_IMAGE,
+        "PIL/ImageDraw.py": FAKE_PIL_IMAGEDRAW,
+        "PIL/ImageFont.py": FAKE_PIL_IMAGEFONT,
+    },
+)
+# How long a game may take to reach its loop, then to end once told to.
+PLAY_TIMEOUT = 20
+QUIT_TIMEOUT = 10
 
 
 def games():
@@ -114,11 +266,12 @@ def static_meta(game):
     return None
 
 
-def run_without_hardware(script, *args, fakes=None):
-    """Runs `script` with the fake packages, a fake webbrowser and an empty
-    XDG_RUNTIME_DIR. Returns the CompletedProcess, whether a fake wrote its
-    witness, and the content of XDG_RUNTIME_DIR. Asserts nothing, so a
-    thread can call it. `fakes`, {relative path: source}, replaces the
+@contextlib.contextmanager
+def sandbox(fakes=None):
+    """Yields (tmp, env, witness, run_dir): env puts the fake packages and a
+    fake webbrowser first on PYTHONPATH, points XDG_RUNTIME_DIR at the empty
+    run_dir and the other XDG directories and HOME inside tmp; a fake writes
+    the file `witness`. `fakes`, {relative path: source}, replaces the
     killing fakes, for instance with IMPORTABLE_HARDWARE."""
     if fakes is None:
         fakes = {
@@ -146,6 +299,14 @@ def run_without_hardware(script, *args, fakes=None):
             HOME=os.path.join(tmp, "home"),
             HARDWARE_WITNESS=witness,
         )
+        yield tmp, env, witness, run_dir
+
+
+def run_without_hardware(script, *args, fakes=None):
+    """Runs `script` in a sandbox(fakes). Returns the CompletedProcess,
+    whether a fake wrote its witness, and the content of XDG_RUNTIME_DIR.
+    Asserts nothing, so a thread can call it."""
+    with sandbox(fakes) as (tmp, env, witness, run_dir):
         res = subprocess.run(
             [sys.executable, str(script)] + list(args),
             cwd=tmp,
@@ -155,6 +316,42 @@ def run_without_hardware(script, *args, fakes=None):
             timeout=30,
         )
         return res, os.path.exists(witness), os.listdir(run_dir)
+
+
+def play_then_quit(script):
+    """Runs `script` without an option in a sandbox(PLAYABLE_HARDWARE),
+    waits up to PLAY_TIMEOUT for its loop, then sends it SIGINT, the Ctrl+C
+    of the terminal. Returns its exit code, None when it did not end within
+    QUIT_TIMEOUT (it is then killed), whether it reached its loop, and its
+    stderr. Asserts nothing, so a thread can call it."""
+    with sandbox(PLAYABLE_HARDWARE) as (tmp, env, witness, _run_dir):
+        sdplus = static_meta(Path(script))["sdplus"]
+        env["FAKE_DECK"] = "plus" if sdplus else "original"
+        proc = subprocess.Popen(
+            [sys.executable, str(script)],
+            cwd=tmp,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + PLAY_TIMEOUT
+        while (
+            not os.path.exists(witness)
+            and proc.poll() is None
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+        playing = os.path.exists(witness)
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGINT)
+        try:
+            _out, err = proc.communicate(timeout=QUIT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            _out, err = proc.communicate()
+            return None, playing, err
+        return proc.returncode, playing, err
 
 
 def run_all(*args, fakes=None):
@@ -391,6 +588,23 @@ class TestMeta(unittest.TestCase):
         )
         self.assertTrue(imported, res.stderr)
         self.assertEqual(77, res.returncode, res.stderr)
+
+
+class TestPlaying(unittest.TestCase):
+    """CONTRACT.md, Playing: without an option a game opens the first deck,
+    plays, and exits when the player quits. --help names no way of its
+    own to quit, so every game quits as a terminal program does, by Ctrl+C:
+    SIGINT. Inside ERPLibre, the hand-over passes that exit code on; its
+    own tests cover that."""
+
+    def test_every_game_quit_by_sigint_exits_0(self):
+        paths = games()
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(play_then_quit, paths))
+        for path, (code, playing, err) in zip(paths, results):
+            with self.subTest(game=path.name):
+                self.assertTrue(playing, err)
+                self.assertEqual(0, code, err)
 
 
 class TestGallery(unittest.TestCase):
